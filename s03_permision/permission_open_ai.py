@@ -20,7 +20,7 @@ from dotenv import load_dotenv
 from openai import OpenAI
 
 load_dotenv(override=True)
-
+WORKDIR = Path(__file__).resolve().parents[1]
 client = OpenAI(
     api_key=os.environ["OPENAI_API_KEY"],
     base_url=os.environ["OPENAI_BASE_URL"],
@@ -29,15 +29,16 @@ MODEL = os.getenv("MODEL_ID", "deepseek-v4.1-flash")
 
 ENVIRONMENT_PROMPT = (
     "Windows: the bash tool runs through cmd.exe; use cmd.exe syntax, not Unix "
-    "Bash or PowerShell syntax"
+    "Bash or PowerShell syntax, and prefer dedicated file tools for file operations"
     if os.name == "nt"
     else "Unix-like: the bash tool runs the system shell"
 )
 
-WORKDIR = Path(__file__).resolve().parents[1]
 SYSTEM = (
     f"You are a coding agent at {WORKDIR}. Environment: {ENVIRONMENT_PROMPT}. "
-    "All tool paths are relative to this root. Act, don't explain."
+    "Use tools to solve tasks. Do not ask for approval yourself. "
+    "For destructive operations, still request the tool call; "
+    "the harness will approve or deny before execution."
 )
 
 
@@ -262,7 +263,12 @@ def check_rules(tool_name: str, args: dict) -> str | None:
 def ask_user(tool_name: str, args: dict, reason: str) -> str:
     print(f"\n\033[33m[permission] {reason}\033[0m")
     print(f"   Tool: {tool_name}({args})")
-    choice = input("   Allow? [y/N] ").strip().lower()
+    try:
+        choice = input("   Allow? [y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        # 非交互环境下没有可读取的答案，按拒绝处理，避免进程崩溃
+        print()
+        return "deny"
     return "allow" if choice in ("y", "yes") else "deny"
 
 
@@ -275,15 +281,15 @@ def check_permission(tool_name: str, args: dict) -> bool:
             print(f"\n\033[31m[blocked] {reason}\033[0m")
             return False
 
-        # Gate 2 规则匹配
-        reason = check_rules(tool_name, args)
+    # Gate 2 规则匹配
+    reason = check_rules(tool_name, args)
 
-        # Gate 3 询问用户审批
-        if reason:
-            decision = ask_user(tool_name, args, reason)
-            if decision == "deny":
-                return False
-        return True
+    # Gate 3 询问用户审批
+    if reason:
+        decision = ask_user(tool_name, args, reason)
+        if decision == "deny":
+            return False
+    return True
 
 
 def agent_loop(messages: list):
@@ -309,16 +315,43 @@ def agent_loop(messages: list):
         for call in tool_calls:
             function = call.function
             print(f"-------function: {function} ----------")
-            args = json.loads(function.arguments or "{}")
+
+            try:
+                args = json.loads(function.arguments or "{}")
+            except json.JSONDecodeError as e:
+                # 参数解析失败也必须回一条 tool 消息，保持 tool_call_id 配对
+                print(f"\033[31m[error] invalid tool arguments: {e}\033[0m")
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "content": f"Error: invalid JSON arguments: {e}",
+                    }
+                )
+                continue
+
+            if not isinstance(args, dict):
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "content": "Error: tool arguments must be a JSON object",
+                    }
+                )
+                continue
+
             print("-------tool_calls_args:----------")
             print(f"\033[33m$ {args}\033[0m")
 
             # s03 change: run through permission pipeline before executing
             if not check_permission(function.name, args):
+                print("\n-------tool_calls_result:----------")
+                print(" Permission denied.\n")
+                # OpenAI 形状：role=tool + tool_call_id，缺了它下一轮请求就是非法消息
                 messages.append(
                     {
-                        "type": "tool_result",
-                        "tool_use_id": call.id,
+                        "role": "tool",
+                        "tool_call_id": call.id,
                         "content": "Permission denied.",
                     }
                 )
@@ -347,14 +380,14 @@ def agent_loop(messages: list):
 
 
 if __name__ == "__main__":
-    print("s02: Tool Use - four tools added to s01")
+    print("s03: Permission")
     print("Enter a question, press Enter to send. Type q to quit.\n")
 
     history = []
     while True:
         try:
             # \001/\002 tell Readline the ANSI escapes have zero display width.
-            query = input("\001\033[36m\002s02 >> \001\033[0m\002")
+            query = input("\001\033[36m\002s03 >> \001\033[0m\002")
         except (EOFError, KeyboardInterrupt):
             break
         if not query.strip():
@@ -366,8 +399,11 @@ if __name__ == "__main__":
         agent_loop(history)
         # Print the model's final text response (OpenAI 下就是普通字符串)
         final = history[-1].get("content")
-        if isinstance(final, str):
+        if isinstance(final, str) and final.strip():
             print("-------final----------\n")
             print(f" {final} \n")
             print("------------------\n")
+        else:
+            # content 为 None 时上面不打印，看起来像“卡住了”，这里给个明确提示
+            print("\033[90m(no assistant text this turn)\033[0m\n")
         print()

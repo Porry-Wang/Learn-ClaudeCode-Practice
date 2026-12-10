@@ -236,12 +236,12 @@ def check_permission(block) -> bool:
             print(f"\n\033[31m[blocked] {reason}\033[0m")
             return False
 
-        reason = check_rules(block.name, block.input)
-        if reason:
-            decision = ask_user(block.name, block.input, reason)
-            if decision == "deny":
-                return False
-        return True
+    reason = check_rules(block.name, block.input)
+    if reason:
+        decision = ask_user(block.name, block.input, reason)
+        if decision == "deny":
+            return False
+    return True
 
 
 # -- Agent loop: same as s02, with check_permission() inserted --
