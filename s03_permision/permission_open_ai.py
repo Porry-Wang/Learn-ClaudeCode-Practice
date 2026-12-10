@@ -217,7 +217,7 @@ def check_deny_list(command: str) -> str | None:
     for deny in DENY_LIST:
         if deny in command:
             return f"Blocked: '{deny}' is on the deny list"
-        return None
+    return None
 
 
 # Gate 2: Rule matching - context-dependent checks
@@ -266,20 +266,25 @@ def ask_user(tool_name: str, args: dict, reason: str) -> str:
     return "allow" if choice in ("y", "yes") else "deny"
 
 
-# Pipeline: all three gates chained
-def check_permission(block) -> bool:
-    if block.name == "bash":
-        reason = check_deny_list(block.input.get("command", ""))
+# Pipeline: all three gates chained (OpenAI 版：工具名和参数由调用方解析后传入)
+def check_permission(tool_name: str, args: dict) -> bool:
+    if tool_name == "bash":
+        # Gate 1 拒绝命令
+        reason = check_deny_list(args.get("command", ""))
         if reason:
             print(f"\n\033[31m[blocked] {reason}\033[0m")
             return False
 
-        reason = check_rules(block.name, block.input)
+        # Gate 2 规则匹配
+        reason = check_rules(tool_name, args)
+
+        # Gate 3 询问用户审批
         if reason:
-            decision = ask_user(block.name, block.input, reason)
+            decision = ask_user(tool_name, args, reason)
             if decision == "deny":
                 return False
         return True
+
 
 def agent_loop(messages: list):
     for turn in range(1, 50):
@@ -309,7 +314,7 @@ def agent_loop(messages: list):
             print(f"\033[33m$ {args}\033[0m")
 
             # s03 change: run through permission pipeline before executing
-            if not check_permission(call.name, call.input):
+            if not check_permission(function.name, args):
                 messages.append(
                     {
                         "type": "tool_result",

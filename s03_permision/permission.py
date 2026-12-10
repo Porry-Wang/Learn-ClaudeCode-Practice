@@ -179,7 +179,7 @@ def check_deny_list(command: str) -> str | None:
     for deny in DENY_LIST:
         if deny in command:
             return f"Blocked: '{deny}' is on the deny list"
-        return None
+    return None
 
 
 # Gate 2: Rule matching - context-dependent checks
