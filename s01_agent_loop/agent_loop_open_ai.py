@@ -22,7 +22,6 @@ client = OpenAI(
     api_key=os.environ["OPENAI_API_KEY"],
     base_url=os.environ["OPENAI_BASE_URL"],
 )
-
 MODEL = os.getenv("MODEL_ID", "deepseek-v4.1-flash")
 
 ENVIRONMENT_PROMPT = (
