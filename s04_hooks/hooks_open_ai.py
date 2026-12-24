@@ -234,10 +234,10 @@ def contains_destructive_command(command: str) -> bool:
     return bool(DESTRUCTIVE_COMMAND_WORD.search(command))
 
 
-def permission_hook(block):
+def permission_hook(tool_name: str, args: dict) -> str | None:
     """PreToolUse: s03 check_permission() logic moved here."""
-    if block.name == "bash":
-        command = block.input.get("command", "")
+    if tool_name == "bash":
+        command = args.get("command", "")
         for pattern in DENY_LIST:
             if pattern in command:
                 print(f"\n\033[31m[blocked]'{pattern}'\033[0m")
@@ -247,16 +247,17 @@ def permission_hook(block):
             kw in command for kw in DESTRUCTIVE
         ):
             print("\n\033[33m[permission] Potentially destructive command\033[0m")
-            print(f"   Tool: {block.name}({block.input})")
-            choice = input("   Allow? [y/N]").strip().lower()
+            print(f"   Tool: {tool_name}({args})")
+            choice = input("   Allow? [y/N] ").strip().lower()
             if choice not in ("y", "yes"):
                 return "Permission denied by user"
 
-    if block.name in ("read_file", "write_file", "edit_file"):
-        path = block.input.get("path", "")
+    # 注意：run_* 里的 safe_path 仍会硬拦一次，所以这里选 y 也可能拿到 Error 结果
+    if tool_name in ("read_file", "write_file", "edit_file"):
+        path = args.get("path", "")
         if not (WORKDIR / path).resolve().is_relative_to(WORKDIR):
             print("\n\033[33m[permission] Access outside workspace\033[0m")
-            print(f"   Tool: {block.name}({block.input})")
+            print(f"   Tool: {tool_name}({args})")
             choice = input("   Allow? [y/N] ").strip().lower()
             if choice not in ("y", "yes"):
                 return "Permission denied by user"
@@ -264,17 +265,17 @@ def permission_hook(block):
     return None
 
 
-def log_hook(block):
+def log_hook(tool_name: str, args: dict) -> None:
     """PreToolUse: log every tool call."""
-    args_preview = str(list(block.input.values())[:2])[:60]
-    print(f"\033[90m[HOOK] {block.name}({args_preview})\033[0m")
+    args_preview = str(list(args.values())[:2])[:60]
+    print(f"\033[90m[HOOK] {tool_name}({args_preview})\033[0m")
 
 
-def large_output_hook(block, output):
+def large_output_hook(tool_name: str, output: str) -> None:
     """PostToolUse: warn on large output."""
-    if len(str(output)) > 100000:
+    if len(str(output)) > 20000:
         print(
-            f"\033[33m[HOOK] Large output from {block.name}: {len(str(output))} chars\033[0m"
+            f"\033[33m[HOOK] Large output from {tool_name}: {len(str(output))} chars\033[0m"
         )
 
 
@@ -285,18 +286,16 @@ def context_inject_hook(query: str):
 
 # Stop hook: print summary when loop is about to exit
 def summary_hook(messages: list):
+    # OpenAI 形状：工具结果是独立 role="tool" 消息，没有 Anthropic 的 type="tool_result"
     tool_count = sum(
-        1
-        for m in messages
-        for b in (m.get("content") if isinstance(m.get("content"), list) else [])
-        if isinstance(b, dict) and b.get("type") == "tool_result"
+        1 for m in messages if isinstance(m, dict) and m.get("role") == "tool"
     )
     print(f"\033[90m[HOOK] Stop: session used {tool_count} tool calls\033[0m")
 
 
 register_hook("UserPromptSubmit", context_inject_hook)
-register_hook("PreToolUse", permission_hook)
-register_hook("PreToolUse", log_hook)
+register_hook("PreToolUse", log_hook)  # 先记录，被拦截的调用也留痕
+register_hook("PreToolUse", permission_hook)  # 返回非 None 即拦截
 register_hook("PostToolUse", large_output_hook)
 register_hook("Stop", summary_hook)
 
@@ -356,16 +355,17 @@ def agent_loop(messages: list):
             print("-------tool_calls_args:----------")
             print(f"\033[33m$ {args}\033[0m")
 
-            # s03 change: run through permission pipeline before executing
-            if not check_permission(function.name, args):
+            # s04 change: hooks decide permission instead of hard-coded check
+            blocked = trigger_hooks("PreToolUse", function.name, args)
+            if blocked is not None:
                 print("\n-------tool_calls_result:----------")
-                print(" Permission denied.\n")
+                print(f" {blocked} \n")
                 # OpenAI 形状：role=tool + tool_call_id，缺了它下一轮请求就是非法消息
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": call.id,
-                        "content": "Permission denied.",
+                        "content": str(blocked),
                     }
                 )
                 continue
@@ -380,8 +380,10 @@ def agent_loop(messages: list):
             except Exception as e:
                 # 工具异常必须隔离在单个 call 内，否则 tool_calls 缺配对会让下轮请求 400
                 call_results = f"Error: tool {function.name} failed: {e}"
+            call_results = str(call_results)
+            trigger_hooks("PostToolUse", function.name, call_results)
             print("\n-------tool_calls_result:----------")
-            print(f" {str(call_results)[:200]} \n")
+            print(f" {call_results[:200]} \n")
             # Feed tool result back as role=tool, loop continues
             messages.append(
                 {
@@ -393,14 +395,14 @@ def agent_loop(messages: list):
 
 
 if __name__ == "__main__":
-    print("s03: Permission")
+    print("s04: Hooks")
     print("Enter a question, press Enter to send. Type q to quit.\n")
 
     history = []
     while True:
         try:
             # \001/\002 tell Readline the ANSI escapes have zero display width.
-            query = input("\001\033[36m\002s03 >> \001\033[0m\002")
+            query = input("\001\033[36m\002s04 >> \001\033[0m\002")
         except (EOFError, KeyboardInterrupt):
             break
         if not query.strip():
@@ -408,6 +410,7 @@ if __name__ == "__main__":
         if query.strip().lower() in ("q", "exit"):
             break
 
+        trigger_hooks("UserPromptSubmit", query)
         history.append({"role": "user", "content": query})
         agent_loop(history)
         # Print the model's final text response (OpenAI 下就是普通字符串)
